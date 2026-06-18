@@ -1,0 +1,521 @@
+import { useState, useRef } from "react";
+
+const NC = { calories:"#FF6B6B", protein:"#4ECDC4", carbs:"#FFE66D", fat:"#A8E6CF", fiber:"#C3A6FF" };
+const MEALS = ["breakfast","lunch","dinner"];
+const ML = { breakfast:"🌅 Breakfast", lunch:"☀️ Lunch", dinner:"🌙 Dinner" };
+const TARGETS = { calories:2000, protein:150, carbs:250, fat:65, fiber:30 };
+
+async function compressImage(base64, mime) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const MAX = 800;
+      let { width: w, height: h } = img;
+      if (w > MAX || h > MAX) {
+        if (w > h) { h = Math.round(h * MAX / w); w = MAX; }
+        else { w = Math.round(w * MAX / h); h = MAX; }
+      }
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      c.getContext("2d").drawImage(img, 0, 0, w, h);
+      const out = c.toDataURL("image/jpeg", 0.75);
+      resolve({ base64: out.split(",")[1], mime: "image/jpeg" });
+    };
+    img.onerror = reject;
+    img.src = `data:${mime};base64,${base64}`;
+  });
+}
+
+async function analyzeFood(rawB64, rawMime) {
+  let b64 = rawB64, mime = rawMime;
+  try { const r = await compressImage(rawB64, rawMime); b64 = r.base64; mime = r.mime; } catch(_) {}
+  const ctrl = new AbortController();
+  const tid = setTimeout(() => ctrl.abort(), 30000);
+  let res;
+  try {
+    res = await fetch("https://api.anthropic.com/v1/messages", {
+      method:"POST", signal:ctrl.signal,
+      headers:{
+        "Content-Type":"application/json",
+        "anthropic-version":"2023-06-01",
+        "anthropic-dangerous-direct-browser-access":"true",
+      },
+      body: JSON.stringify({
+        model:"claude-sonnet-4-6", max_tokens:500,
+        messages:[{ role:"user", content:[
+          { type:"image", source:{ type:"base64", media_type:mime, data:b64 } },
+          { type:"text", text:`Analyze this food photo. Return ONLY valid JSON, no markdown:
+{"foodName":"name","servingSize":"e.g. 1 bowl ~250g","calories":350,"protein":12,"carbs":45,"fat":8,"fiber":3}
+calories=kcal, rest in grams. Estimate from image.` },
+        ]}],
+      }),
+    });
+    clearTimeout(tid);
+  } catch(e) {
+    clearTimeout(tid);
+    if (e.name==="AbortError") throw new Error("TIMEOUT");
+    throw new Error("NETWORK");
+  }
+  if (!res.ok) throw new Error(res.status===401?"AUTH":"API_"+res.status);
+  const d = await res.json();
+  const txt = d.content?.find(b=>b.type==="text")?.text||"";
+  const clean = txt.replace(/```json|```/g,"").trim();
+  let p;
+  try { p = JSON.parse(clean); }
+  catch { const m = clean.match(/\{[\s\S]*\}/); if(m) p=JSON.parse(m[0]); else throw new Error("PARSE"); }
+  return {
+    foodName: p.foodName||"Unknown Food",
+    servingSize: p.servingSize||"1 serving",
+    calories: Math.round(p.calories||0),
+    protein:  Math.round(p.protein||0),
+    carbs:    Math.round(p.carbs||0),
+    fat:      Math.round(p.fat||0),
+    fiber:    Math.round(p.fiber||0),
+  };
+}
+
+const ERR_MSGS = {
+  AUTH:    "❌ API key issue. Try again.",
+  NETWORK: "📵 No internet. Check connection.",
+  TIMEOUT: "⏱️ Took too long (30s). Try again.",
+  PARSE:   "🤔 Couldn't read food. Try a clearer photo.",
+};
+const errMsg = (c) => ERR_MSGS[c]||"😕 Something went wrong. Try a clearer photo.";
+
+function Ring({ value, max, color, size=76, label }) {
+  const r=(size-10)/2, circ=2*Math.PI*r;
+  const dash=circ*Math.min(value/Math.max(max,1),1);
+  return (
+    <div style={{display:"flex",flexDirection:"column",alignItems:"center",gap:3}}>
+      <div style={{position:"relative",width:size,height:size}}>
+        <svg width={size} height={size} style={{transform:"rotate(-90deg)"}}>
+          <circle cx={size/2} cy={size/2} r={r} fill="none" stroke="rgba(255,255,255,0.07)" strokeWidth={8}/>
+          <circle cx={size/2} cy={size/2} r={r} fill="none" stroke={color} strokeWidth={8}
+            strokeDasharray={`${dash} ${circ}`} strokeLinecap="round"
+            style={{transition:"stroke-dasharray 0.5s"}}/>
+        </svg>
+        <div style={{position:"absolute",inset:0,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center"}}>
+          <span style={{fontSize:13,fontWeight:700,color:"#fff"}}>{value}</span>
+          <span style={{fontSize:9,color:"rgba(255,255,255,0.35)"}}>/{max}</span>
+        </div>
+      </div>
+      <span style={{fontSize:11,color:"rgba(255,255,255,0.6)",fontWeight:600}}>{label}</span>
+    </div>
+  );
+}
+
+function NBar({ label, value, target, color, unit="g" }) {
+  const pct=Math.min((value/Math.max(target,1))*100,100);
+  return (
+    <div style={{marginBottom:11}}>
+      <div style={{display:"flex",justifyContent:"space-between",marginBottom:4}}>
+        <span style={{fontSize:12,color:"rgba(255,255,255,0.75)",fontWeight:600}}>{label}</span>
+        <span style={{fontSize:12,color:"rgba(255,255,255,0.4)"}}>
+          <b style={{color:"#fff"}}>{value}{unit}</b> / {target}{unit}
+          {value<target&&<span style={{color,marginLeft:4}}>({target-value}{unit} left)</span>}
+        </span>
+      </div>
+      <div style={{background:"rgba(255,255,255,0.07)",borderRadius:99,height:7}}>
+        <div style={{width:`${pct}%`,height:"100%",borderRadius:99,background:color,transition:"width 0.5s"}}/>
+      </div>
+    </div>
+  );
+}
+
+function FoodCard({ item, onDel }) {
+  return (
+    <div style={{background:"rgba(255,255,255,0.04)",borderRadius:10,padding:"9px 12px",
+      marginBottom:7,display:"flex",justifyContent:"space-between",alignItems:"center",
+      border:"1px solid rgba(255,255,255,0.06)"}}>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontSize:13,fontWeight:600,color:"#fff",marginBottom:1,
+          overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{item.foodName}</div>
+        <div style={{fontSize:10,color:"rgba(255,255,255,0.35)",marginBottom:4}}>{item.servingSize}</div>
+        <div style={{display:"flex",gap:5,flexWrap:"wrap"}}>
+          {[["Cal",item.calories,NC.calories,""],["P",item.protein,NC.protein,"g"],
+            ["C",item.carbs,NC.carbs,"g"],["F",item.fat,NC.fat,"g"],["Fi",item.fiber,NC.fiber,"g"]
+          ].map(([l,v,c,u])=>(
+            <span key={l} style={{fontSize:10,color:c,fontWeight:700,background:c+"18",padding:"1px 5px",borderRadius:4}}>
+              {l}:{v}{u}
+            </span>
+          ))}
+        </div>
+      </div>
+      {onDel&&<button onClick={onDel} style={{marginLeft:8,background:"rgba(255,80,80,0.15)",
+        border:"none",color:"#FF6B6B",borderRadius:6,padding:"3px 8px",cursor:"pointer",fontSize:15}}>✕</button>}
+    </div>
+  );
+}
+
+// ── ADD FOOD MODAL ─────────────────────────────────────────────────────────────
+// KEY FIX: Uses <label> wrapping <input> directly.
+// Input is invisible (opacity:0) but fills the entire label area via position:absolute.
+// User clicks the visible label → directly activates the file input.
+// NO JavaScript .click() used — works in ALL environments including sandboxed iframes.
+function AddModal({ meal, onAdd, onClose }) {
+  const [stage, setStage] = useState("idle");
+  const [result, setResult] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [err, setErr] = useState("");
+  const camRef = useRef();
+  const galRef = useRef();
+
+  const reset = () => {
+    setStage("idle"); setResult(null); setPreview(null); setErr("");
+    if(camRef.current) camRef.current.value="";
+    if(galRef.current) galRef.current.value="";
+  };
+
+  const handle = async (file) => {
+    if (!file) return;
+    const name=(file.name||"").toLowerCase();
+    if (file.type==="image/heic"||file.type==="image/heif"||name.endsWith(".heic")||name.endsWith(".heif")) {
+      setErr("⚠️ iPhone HEIC format detected!\nGo to: iPhone Settings → Camera → Formats → 'Most Compatible'\nThen retake the photo.");
+      setStage("error"); return;
+    }
+    if (!file.type.startsWith("image/")) {
+      setErr("⚠️ Please pick an image file (JPG, PNG, WEBP)."); setStage("error"); return;
+    }
+    if (file.size > 25*1024*1024) {
+      setErr("⚠️ Photo too large (max 25MB)."); setStage("error"); return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => { setErr("Could not read image. Try another."); setStage("error"); };
+    reader.onload = async (e) => {
+      const url=e.target.result;
+      setPreview(url); setStage("analyzing");
+      try {
+        const data=await analyzeFood(url.split(",")[1], file.type);
+        setResult(data); setStage("result");
+      } catch(ex) { setErr(errMsg(ex.message)); setStage("error"); }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Shared label style (looks like a big button)
+  const camStyle = {
+    display:"flex", alignItems:"center", justifyContent:"center", gap:14,
+    width:"100%", padding:"20px 0", marginBottom:12, cursor:"pointer",
+    background:"linear-gradient(135deg,rgba(78,205,196,0.13),rgba(68,168,179,0.07))",
+    border:"2px solid rgba(78,205,196,0.4)", borderRadius:14,
+    position:"relative", boxSizing:"border-box", userSelect:"none",
+  };
+  const galStyle = {
+    display:"flex", alignItems:"center", justifyContent:"center", gap:14,
+    width:"100%", padding:"20px 0", cursor:"pointer",
+    background:"rgba(255,255,255,0.05)", border:"2px solid rgba(255,255,255,0.12)",
+    borderRadius:14, position:"relative", boxSizing:"border-box", userSelect:"none",
+  };
+  // Invisible input fills entire label — direct user click, no JS
+  const inputOverlay = {
+    position:"absolute", inset:0, opacity:0,
+    cursor:"pointer", width:"100%", height:"100%",
+  };
+
+  return (
+    <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.88)",zIndex:200,
+      display:"flex",alignItems:"flex-end",justifyContent:"center"}}
+      onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div style={{background:"#13131F",borderRadius:"20px 20px 0 0",padding:22,
+        width:"100%",maxWidth:480,maxHeight:"90vh",overflowY:"auto",
+        border:"1px solid rgba(255,255,255,0.1)",borderBottom:"none"}}>
+
+        {/* Header */}
+        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:20}}>
+          <div>
+            <div style={{color:"#fff",fontSize:16,fontWeight:700}}>Add to {ML[meal]}</div>
+            <div style={{color:"rgba(255,255,255,0.35)",fontSize:12,marginTop:2}}>Take or upload a food photo</div>
+          </div>
+          <button onClick={onClose} style={{background:"rgba(255,255,255,0.08)",border:"none",
+            color:"rgba(255,255,255,0.7)",borderRadius:8,padding:"5px 11px",cursor:"pointer",fontSize:17}}>✕</button>
+        </div>
+
+        {/* ── IDLE: label-based buttons ── */}
+        {stage==="idle" && (
+          <>
+            {/* CAMERA — label wraps invisible input */}
+            <label style={camStyle}>
+              <input
+                ref={camRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/gif"
+                capture="environment"
+                style={inputOverlay}
+                onChange={e => { handle(e.target.files?.[0]); e.target.value=""; }}
+              />
+              <span style={{fontSize:32,pointerEvents:"none"}}>📷</span>
+              <div style={{textAlign:"left",pointerEvents:"none"}}>
+                <div style={{color:"#4ECDC4",fontWeight:700,fontSize:15}}>Open Camera</div>
+                <div style={{color:"rgba(255,255,255,0.35)",fontSize:12,marginTop:2}}>
+                  Take a photo right now
+                </div>
+              </div>
+            </label>
+
+            {/* GALLERY — label wraps invisible input */}
+            <label style={galStyle}>
+              <input
+                ref={galRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/gif"
+                style={inputOverlay}
+                onChange={e => { handle(e.target.files?.[0]); e.target.value=""; }}
+              />
+              <span style={{fontSize:32,pointerEvents:"none"}}>🖼️</span>
+              <div style={{textAlign:"left",pointerEvents:"none"}}>
+                <div style={{color:"#fff",fontWeight:700,fontSize:15}}>Choose from Gallery</div>
+                <div style={{color:"rgba(255,255,255,0.35)",fontSize:12,marginTop:2}}>
+                  Pick an existing photo
+                </div>
+              </div>
+            </label>
+
+            <div style={{marginTop:14,background:"rgba(255,255,255,0.04)",borderRadius:10,
+              padding:"10px 14px",fontSize:12,color:"rgba(255,255,255,0.4)",textAlign:"center",lineHeight:1.6}}>
+              📱 <b style={{color:"rgba(255,255,255,0.6)"}}>Phone:</b> Camera button opens rear camera directly<br/>
+              💻 <b style={{color:"rgba(255,255,255,0.6)"}}>Desktop:</b> Opens file picker to select a photo
+            </div>
+          </>
+        )}
+
+        {/* ── ANALYZING ── */}
+        {stage==="analyzing" && (
+          <div style={{textAlign:"center",padding:"28px 0"}}>
+            {preview&&<img src={preview} alt="" style={{width:"100%",maxHeight:180,
+              objectFit:"cover",borderRadius:12,marginBottom:18}}/>}
+            <div style={{display:"flex",justifyContent:"center",gap:7,marginBottom:14}}>
+              {[0,1,2].map(i=>(
+                <div key={i} style={{width:10,height:10,borderRadius:"50%",background:"#4ECDC4",
+                  animation:`cdtpulse 1.2s ease ${i*0.2}s infinite`}}/>
+              ))}
+            </div>
+            <style>{`@keyframes cdtpulse{0%,80%,100%{transform:scale(0.4);opacity:0.2}40%{transform:scale(1);opacity:1}}`}</style>
+            <div style={{color:"#4ECDC4",fontWeight:700,fontSize:15,marginBottom:6}}>
+              🤖 AI is analyzing your food...
+            </div>
+            <div style={{color:"rgba(255,255,255,0.35)",fontSize:12}}>
+              Compressing · Detecting nutrients · Estimating calories
+            </div>
+          </div>
+        )}
+
+        {/* ── RESULT ── */}
+        {stage==="result"&&result&&(
+          <>
+            {preview&&<img src={preview} alt="" style={{width:"100%",maxHeight:170,
+              objectFit:"cover",borderRadius:12,marginBottom:14}}/>}
+            <div style={{background:"rgba(78,205,196,0.07)",border:"1px solid rgba(78,205,196,0.2)",
+              borderRadius:12,padding:14,marginBottom:14}}>
+              <div style={{fontSize:16,fontWeight:800,color:"#fff",marginBottom:2}}>{result.foodName}</div>
+              <div style={{fontSize:11,color:"rgba(255,255,255,0.4)",marginBottom:12}}>{result.servingSize}</div>
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:9}}>
+                {[
+                  ["🔥 Calories",result.calories,NC.calories,"kcal"],
+                  ["💪 Protein", result.protein, NC.protein, "g"],
+                  ["🌾 Carbs",   result.carbs,   NC.carbs,   "g"],
+                  ["🥑 Fat",     result.fat,     NC.fat,     "g"],
+                  ["🥦 Fiber",   result.fiber,   NC.fiber,   "g"],
+                ].map(([lbl,val,col,unit])=>(
+                  <div key={lbl} style={{background:col+"12",borderRadius:8,padding:"9px 11px"}}>
+                    <div style={{fontSize:10,color:"rgba(255,255,255,0.4)",marginBottom:2}}>{lbl}</div>
+                    <div style={{fontSize:17,fontWeight:800,color:col}}>
+                      {val}<span style={{fontSize:11,fontWeight:400,color:"rgba(255,255,255,0.3)",marginLeft:2}}>{unit}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <button onClick={()=>{onAdd(result);onClose();}} style={{width:"100%",padding:13,
+              background:"linear-gradient(135deg,#4ECDC4,#44A8B3)",border:"none",
+              borderRadius:11,color:"#fff",fontSize:14,fontWeight:700,cursor:"pointer",marginBottom:9}}>
+              ✅ Add to {ML[meal]}
+            </button>
+            <button onClick={reset} style={{width:"100%",padding:11,background:"rgba(255,255,255,0.05)",
+              border:"1px solid rgba(255,255,255,0.1)",borderRadius:11,
+              color:"rgba(255,255,255,0.5)",fontSize:13,cursor:"pointer"}}>
+              📷 Try a different photo
+            </button>
+          </>
+        )}
+
+        {/* ── ERROR ── */}
+        {stage==="error"&&(
+          <div style={{textAlign:"center",padding:"16px 0"}}>
+            {preview&&<img src={preview} alt="" style={{width:"100%",maxHeight:140,
+              objectFit:"cover",borderRadius:12,marginBottom:14,opacity:0.5}}/>}
+            <div style={{fontSize:36,marginBottom:10}}>😕</div>
+            <div style={{background:"rgba(255,107,107,0.1)",border:"1px solid rgba(255,107,107,0.25)",
+              borderRadius:11,padding:"12px 14px",marginBottom:14}}>
+              <p style={{color:"#FF6B6B",fontSize:13,fontWeight:600,margin:0,lineHeight:1.7,
+                whiteSpace:"pre-line"}}>{err}</p>
+            </div>
+            <button onClick={reset} style={{width:"100%",padding:11,
+              background:"rgba(78,205,196,0.1)",border:"1px solid rgba(78,205,196,0.25)",
+              borderRadius:11,color:"#4ECDC4",fontSize:13,fontWeight:600,cursor:"pointer"}}>
+              📷 Try Again
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── MAIN APP ──────────────────────────────────────────────────────────────────
+export default function App() {
+  const [meals, setMeals] = useState({ breakfast:[], lunch:[], dinner:[] });
+  const [modal, setModal] = useState(null);
+  const [tab, setTab] = useState("overview");
+
+  const addFood=(mt,item)=>setMeals(m=>({...m,[mt]:[...m[mt],{...item,id:Date.now()}]}));
+  const delFood=(mt,id)=>setMeals(m=>({...m,[mt]:m[mt].filter(f=>f.id!==id)}));
+
+  const totals=MEALS.reduce((acc,m)=>{
+    meals[m].forEach(i=>{
+      acc.calories+=i.calories||0; acc.protein+=i.protein||0;
+      acc.carbs+=i.carbs||0; acc.fat+=i.fat||0; acc.fiber+=i.fiber||0;
+    });
+    return acc;
+  },{calories:0,protein:0,carbs:0,fat:0,fiber:0});
+
+  const calPct=Math.round((totals.calories/TARGETS.calories)*100);
+  const rem=Math.max(TARGETS.calories-totals.calories,0);
+  const today=new Date().toLocaleDateString("en-IN",{weekday:"long",day:"numeric",month:"long"});
+
+  return (
+    <div style={{minHeight:"100vh",background:"#0D0D1A",color:"#fff",
+      fontFamily:"system-ui,-apple-system,sans-serif"}}>
+
+      {/* Header */}
+      <div style={{background:"#13131F",borderBottom:"1px solid rgba(255,255,255,0.06)",
+        padding:"13px 18px",display:"flex",justifyContent:"space-between",alignItems:"center",
+        position:"sticky",top:0,zIndex:50}}>
+        <div>
+          <div style={{fontSize:18,fontWeight:800}}>
+            Calorie<span style={{color:"#4ECDC4"}}>IQ</span>
+          </div>
+          <div style={{fontSize:11,color:"rgba(255,255,255,0.3)",marginTop:1}}>{today}</div>
+        </div>
+        <div style={{background:"rgba(78,205,196,0.12)",borderRadius:8,padding:"5px 12px",
+          fontSize:12,fontWeight:600,color:"#4ECDC4"}}>Live Demo 🟢</div>
+      </div>
+
+      {/* Tabs */}
+      <div style={{display:"flex",borderBottom:"1px solid rgba(255,255,255,0.06)"}}>
+        {[{id:"overview",label:"📊 Overview"},{id:"meals",label:"🍽️ Meals"}].map(t=>(
+          <button key={t.id} onClick={()=>setTab(t.id)} style={{
+            flex:1,padding:13,background:"none",border:"none",
+            color:tab===t.id?"#4ECDC4":"rgba(255,255,255,0.38)",
+            fontWeight:tab===t.id?700:400,fontSize:13,cursor:"pointer",
+            borderBottom:tab===t.id?"2px solid #4ECDC4":"2px solid transparent",
+          }}>{t.label}</button>
+        ))}
+      </div>
+
+      <div style={{padding:18,maxWidth:480,margin:"0 auto"}}>
+
+        {/* OVERVIEW */}
+        {tab==="overview"&&(
+          <>
+            {/* Calorie card */}
+            <div style={{background:"linear-gradient(135deg,#1A1A2E,#16213E)",
+              border:"1px solid rgba(255,107,107,0.2)",borderRadius:18,padding:20,marginBottom:16}}>
+              <div style={{fontSize:11,color:"rgba(255,255,255,0.4)",fontWeight:600,marginBottom:4,letterSpacing:1}}>TODAY'S CALORIES</div>
+              <div style={{display:"flex",alignItems:"flex-end",gap:8,marginBottom:10}}>
+                <span style={{fontSize:44,fontWeight:900,color:NC.calories,lineHeight:1}}>{totals.calories}</span>
+                <span style={{fontSize:14,color:"rgba(255,255,255,0.3)",marginBottom:5}}>/ {TARGETS.calories} kcal</span>
+              </div>
+              <div style={{background:"rgba(255,255,255,0.07)",borderRadius:99,height:9,marginBottom:9}}>
+                <div style={{width:`${Math.min(calPct,100)}%`,height:"100%",borderRadius:99,
+                  background:calPct>100?"#FF6B6B":"linear-gradient(90deg,#FF6B6B,#ff8e53)",
+                  transition:"width 0.6s"}}/>
+              </div>
+              <div style={{display:"flex",justifyContent:"space-between"}}>
+                <span style={{fontSize:12,color:"rgba(255,255,255,0.4)"}}>{calPct}% of goal</span>
+                <span style={{fontSize:12,color:"#4ECDC4",fontWeight:600}}>
+                  {rem>0?`${rem} kcal left`:"🎉 Goal reached!"}
+                </span>
+              </div>
+            </div>
+
+            {/* Rings */}
+            <div style={{background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.06)",
+              borderRadius:15,padding:"16px 12px",marginBottom:16}}>
+              <div style={{fontSize:10,color:"rgba(255,255,255,0.4)",fontWeight:600,marginBottom:14,letterSpacing:1}}>QUICK REFERENCE</div>
+              <div style={{display:"flex",justifyContent:"space-around",flexWrap:"wrap",gap:10}}>
+                <Ring value={totals.protein} max={TARGETS.protein} color={NC.protein} label="Protein"/>
+                <Ring value={totals.carbs}   max={TARGETS.carbs}   color={NC.carbs}   label="Carbs"/>
+                <Ring value={totals.fat}     max={TARGETS.fat}     color={NC.fat}     label="Fat"/>
+                <Ring value={totals.fiber}   max={TARGETS.fiber}   color={NC.fiber}   label="Fiber"/>
+              </div>
+            </div>
+
+            {/* Bars */}
+            <div style={{background:"rgba(255,255,255,0.03)",border:"1px solid rgba(255,255,255,0.06)",
+              borderRadius:15,padding:16,marginBottom:16}}>
+              <div style={{fontSize:10,color:"rgba(255,255,255,0.4)",fontWeight:600,marginBottom:14,letterSpacing:1}}>NUTRIENT BREAKDOWN</div>
+              <NBar label="💪 Protein" value={totals.protein} target={TARGETS.protein} color={NC.protein}/>
+              <NBar label="🌾 Carbs"   value={totals.carbs}   target={TARGETS.carbs}   color={NC.carbs}/>
+              <NBar label="🥑 Fat"     value={totals.fat}     target={TARGETS.fat}     color={NC.fat}/>
+              <NBar label="🥦 Fiber"   value={totals.fiber}   target={TARGETS.fiber}   color={NC.fiber}/>
+            </div>
+
+            {/* Quick Add */}
+            <div style={{fontSize:10,color:"rgba(255,255,255,0.4)",fontWeight:600,marginBottom:10,letterSpacing:1}}>
+              TAP TO SCAN FOOD 👇
+            </div>
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:10}}>
+              {MEALS.map(m=>(
+                <button key={m} onClick={()=>setModal(m)} style={{
+                  padding:"16px 6px",background:"rgba(255,255,255,0.04)",
+                  border:"1px solid rgba(255,255,255,0.09)",borderRadius:12,
+                  color:"#fff",cursor:"pointer",textAlign:"center"}}>
+                  <div style={{fontSize:22}}>{m==="breakfast"?"🌅":m==="lunch"?"☀️":"🌙"}</div>
+                  <div style={{marginTop:4,fontSize:10,color:"rgba(255,255,255,0.4)",textTransform:"capitalize"}}>{m}</div>
+                  <div style={{marginTop:3,fontSize:18,color:"#4ECDC4",fontWeight:700}}>+</div>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+
+        {/* MEALS */}
+        {tab==="meals"&&MEALS.map(mt=>{
+          const items=meals[mt];
+          const mc=items.reduce((s,i)=>s+(i.calories||0),0);
+          return (
+            <div key={mt} style={{background:"rgba(255,255,255,0.03)",
+              border:"1px solid rgba(255,255,255,0.07)",borderRadius:15,marginBottom:14,overflow:"hidden"}}>
+              <div style={{padding:"13px 15px",display:"flex",justifyContent:"space-between",
+                alignItems:"center",borderBottom:items.length>0?"1px solid rgba(255,255,255,0.06)":"none"}}>
+                <div>
+                  <div style={{fontSize:14,fontWeight:700}}>{ML[mt]}</div>
+                  <div style={{fontSize:11,color:"rgba(255,255,255,0.3)",marginTop:2}}>
+                    {items.length} item{items.length!==1?"s":""} · {mc} kcal
+                  </div>
+                </div>
+                <button onClick={()=>setModal(mt)} style={{background:"rgba(78,205,196,0.12)",
+                  border:"1px solid rgba(78,205,196,0.25)",color:"#4ECDC4",
+                  borderRadius:9,padding:"7px 13px",cursor:"pointer",fontSize:13,fontWeight:700}}>
+                  + Add
+                </button>
+              </div>
+              {items.length>0&&(
+                <div style={{padding:"10px 12px"}}>
+                  {items.map(item=><FoodCard key={item.id} item={item} onDel={()=>delFood(mt,item.id)}/>)}
+                </div>
+              )}
+              {items.length===0&&(
+                <div style={{padding:18,textAlign:"center",color:"rgba(255,255,255,0.2)",fontSize:13}}>
+                  No food yet · Tap "+ Add" to scan a photo 📸
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {modal&&<AddModal meal={modal} onAdd={item=>addFood(modal,item)} onClose={()=>setModal(null)}/>}
+    </div>
+  );
+}
